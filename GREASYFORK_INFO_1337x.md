@@ -13,6 +13,7 @@
   <li><strong>Theatre mode:</strong> View screenshots and trailers in a larger player with video controls and fullscreen support.</li>
   <li><strong>Quick actions:</strong> Open on Steam and Magnet Download are available in the preview and theatre footer.</li>
   <li><strong>Choose a game:</strong> Search by name or enter a Steam AppID or store URL, then save your selection for future visits.</li>
+  <li><strong>Tag filters:</strong> Show listings that match any or all of the Steam tags you select. Scan the page to find tags from other games.</li>
   <li><strong>Cached previews:</strong> Reuse saved game information and preload titles before hovering.</li>
 </ul>
 

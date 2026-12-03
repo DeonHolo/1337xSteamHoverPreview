@@ -12,7 +12,7 @@ The preview screenshot above was taken with the [Dark Reader](https://darkreader
 
 ## Wiki and Code Review
 
-Version **5.09** keeps the game chooser open while you move to it. [Project wiki](docs/wiki/Home.md) · [Release checklist](RELEASE_CHECKLIST.md) · [Greasy Fork notes](GREASYFORK_CHANGELOG.md)
+Version **5.10** adds page filtering by Steam tags. [Project wiki](docs/wiki/Home.md) · [Release checklist](RELEASE_CHECKLIST.md) · [Greasy Fork notes](GREASYFORK_CHANGELOG.md)
 
 ## Features
 
@@ -22,6 +22,7 @@ Version **5.09** keeps the game chooser open while you move to it. [Project wiki
 - **Description** - Short game description from Steam
 - **Steam Reviews** - Plain Rating row with stars, positive percentage, Steam category and actual review count, plus distinct zero/error states
 - **Actual Steam Tags First** - Real Steam tags in the first meaningful preview, with no genre substitution
+- **Filter by Steam Tags** - Show listings that match any or all selected tags, and browse tags from other games on the page
 - **Release Date** - Game release information
 - **Open on Steam** - Direct Steam store link from the hover card and theatre footer
 - **Magnet Download** - One-click magnet link download from the hover card and theatre footer

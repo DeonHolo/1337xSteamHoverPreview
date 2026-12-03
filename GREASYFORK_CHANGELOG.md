@@ -1,4 +1,5 @@
-## 5.09
+## 5.10
 
-- Keep Choose Steam game open when the expanded chooser moves above the pointer or the pointer crosses other game titles.
-- Dismiss the chooser by selecting a game, using Cancel or Escape, or clicking outside. Cancel pending searches when dismissed.
+- Filter the current page by Steam tags. Match any is the default, with Match all available.
+- Scan the page to find and search tags from other games, including hidden listings. Starting a scan leaves the list intact until you apply a filter.
+- Keep scans running when you switch tabs and reuse the completed scan when you change filters on the same page.

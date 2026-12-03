@@ -198,6 +198,254 @@ function counts(requests) {
 
 try {
     for (const site of Object.keys(products)) {
+        await run(site + ': other page tags can be found before applying a Steam tag filter', async () => {
+            const t = await setup(site, {
+                rows: [...defaultRows.slice(0, 2), { id: 940, title: 'Unknown release title' }],
+                config: { tags: { 620: ['Puzzle'], 4834840: ['Exploration'], 292030: ['Exploration'] } }
+            });
+            try {
+                await t.hover(100);
+                await t.ready(620);
+                await t.card.getByRole('button', { name: 'Filter by tags…' }).click();
+                const picker = t.page.getByRole('dialog', { name: 'Filter this page by Steam tags' });
+                await picker.getByText('Other tags on this page', { exact: true }).click();
+                assert.match(await picker.innerText(), /Scan this page to find tags from other games/);
+                assert.equal(
+                    (await t.fixture()).requests.some((request) => request.term === 'Ecstatica'),
+                    false
+                );
+                await picker.getByRole('button', { name: 'Scan page for tags' }).click();
+                await picker.getByRole('checkbox', { name: 'Exploration', exact: true }).check();
+                assert.equal(await t.page.locator('[data-fixture-id="100"]').isVisible(), true);
+                assert.equal(await t.page.locator('[data-fixture-id="101"]').isVisible(), true);
+                assert.equal(await t.page.getByRole('region', { name: 'Steam tag filter' }).count(), 0);
+                await t.page.evaluate(() => {
+                    const messages = (window.__fixture.filterProgress = []);
+                    new MutationObserver((records) => {
+                        for (const record of records) {
+                            if (!record.target.closest?.('[aria-label="Steam tag filter"]')) continue;
+                            for (const node of record.addedNodes) {
+                                if (node.textContent.startsWith('Checking ')) messages.push(node.textContent);
+                            }
+                        }
+                    }).observe(document.body, { childList: true, subtree: true });
+                });
+                const requestCount = (await t.fixture()).requests.length;
+                await picker.getByRole('button', { name: 'Apply filter' }).click();
+                const clearButton = t.page.getByRole('button', { name: 'Clear filter', exact: true });
+                await clearButton.waitFor({ state: 'visible' });
+                assert.equal(await t.page.locator('[data-fixture-id="100"]').isVisible(), false);
+                assert.equal(await t.page.locator('[data-fixture-id="101"]').isVisible(), true);
+                assert.equal((await t.fixture()).requests.length, requestCount, 'Apply reuses the discovered tags');
+                assert.deepEqual(await t.page.evaluate(() => window.__fixture.filterProgress), []);
+                assert.match(
+                    await t.page.getByRole('region', { name: 'Steam tag filter' }).innerText(),
+                    /verified for 1/
+                );
+
+                await clearButton.click();
+                const changed = t.page.locator('[data-fixture-id="101"]');
+                await changed.evaluate((link) => (link.textContent = 'The Witcher 3: Wild Hunt'));
+                await t.hover(100);
+                await t.ready(620);
+                await t.card.getByRole('button', { name: 'Filter by tags…' }).click();
+                await picker.getByText('Other tags on this page', { exact: true }).click();
+                await picker.getByRole('checkbox', { name: 'Exploration', exact: true }).check();
+                await picker.getByRole('button', { name: 'Apply filter' }).click();
+                await clearButton.waitFor({ state: 'visible' });
+                assert.equal(await changed.isVisible(), true);
+                assert.deepEqual(await t.page.evaluate(() => window.__fixture.filterProgress), [
+                    'Checking 0 of 1 Steam listings…',
+                    'Checking 1 of 1 Steam listings…'
+                ]);
+                const { requests } = await t.fixture();
+                assert.ok(requests.slice(requestCount).some((request) => /witcher/i.test(request.term)));
+                t.noErrors();
+            } finally {
+                await t.close();
+            }
+        });
+
+        await run(site + ': a Steam tag filter scan overlaps lookups in a background tab', async () => {
+            const t = await setup(site, {
+                rows: [defaultRows[0], defaultRows[1], defaultRows[3]],
+                config: {
+                    delaysByTerm: { Ecstatica: { search: 600 }, 'The Witcher 3: Wild Hunt': { search: 600 } }
+                }
+            });
+            try {
+                await t.hover(100);
+                await t.ready(620);
+                await t.card.getByRole('button', { name: 'Filter by tags…' }).click();
+                const picker = t.page.getByRole('dialog', { name: 'Filter this page by Steam tags' });
+                await picker.getByRole('checkbox', { name: 'Puzzle', exact: true }).check();
+                await t.page.evaluate(() => window.__fixture.setHidden(true));
+                await picker.getByRole('button', { name: 'Apply filter' }).click();
+                await t.page.getByRole('button', { name: 'Clear filter', exact: true }).waitFor({ state: 'visible' });
+
+                const { requests } = await t.fixture();
+                const ecstatica = requests.find((request) => request.kind === 'search' && request.term === 'Ecstatica');
+                const witcher = requests.find((request) => request.kind === 'search' && /witcher/i.test(request.term));
+                assert.ok(ecstatica && witcher, 'Both uncached listings were searched');
+                assert.ok(
+                    ecstatica.start < witcher.end && witcher.start < ecstatica.end,
+                    'The two title lookups overlap while the tab is hidden'
+                );
+                assert.match(
+                    await t.page.getByRole('region', { name: 'Steam tag filter' }).innerText(),
+                    /Showing 1 of 3/
+                );
+                t.noErrors();
+            } finally {
+                await t.close();
+            }
+        });
+
+        await run(site + ': Steam tag filter supports any and all, other page tags and scan cancellation', async () => {
+            const tagA = 'Roguelike Deckbuilder';
+            const tagB = 'Roguelite';
+            const longList = [tagA, 'Card Game', 'Card Battler', 'Roguelike', 'Deckbuilding', 'Strategy', tagB];
+            const t = await setup(site, {
+                rows: [...defaultRows, { id: 940, title: 'Unknown release title' }],
+                config: {
+                    tags: { 620: longList, 4834840: [tagA], 1245620: longList, 292030: ['Action Roguelite'] },
+                    delaysByTerm: { Ecstatica: { search: 800 } }
+                }
+            });
+            const row = (id) => t.page.locator(`[data-topic-id="${id}"]`);
+            const bar = t.page.getByRole('region', { name: 'Steam tag filter' });
+            const picker = t.page.getByRole('dialog', { name: 'Filter this page by Steam tags' });
+            const defaultTheme = site === '1337x' ? 'light' : 'dark';
+            const alternateTheme = defaultTheme === 'light' ? 'dark' : 'light';
+            const colors = (element) => element.evaluate((el) => getComputedStyle(el).colorScheme);
+            async function openPicker() {
+                await t.hover(100);
+                await t.ready(620);
+                assert.doesNotMatch(await t.card.locator('.steamTags').innerText(), /Roguelite/);
+                const trigger = t.card.getByRole('button', { name: 'Filter by tags…' });
+                const layouts = await trigger.evaluate(async (button) => {
+                    const group = button.parentElement;
+                    const tags = group.parentElement;
+                    const divider = group.querySelector('.steamTagFilterDivider');
+                    const rating = tags.parentElement.querySelector('.steamRating');
+                    const resize = async (width) => {
+                        tags.style.width = width;
+                        window.dispatchEvent(new Event('resize'));
+                        await new Promise((resolve) => requestAnimationFrame(resolve));
+                        const range = document.createRange();
+                        range.selectNodeContents(group.previousSibling);
+                        const lines = [...range.getClientRects()].filter((rect) => rect.width > 0);
+                        return {
+                            tagLines: lines.length,
+                            ownLine: group.getBoundingClientRect().top >= lines.at(-1).bottom,
+                            divider: getComputedStyle(divider).visibility,
+                            sameColor: getComputedStyle(divider).color === getComputedStyle(rating).color,
+                            gutter: Math.round(button.getBoundingClientRect().left - tags.getBoundingClientRect().left)
+                        };
+                    };
+                    const wide = await resize('600px');
+                    // Leave enough room for all tags, with too little space for the divider and action together.
+                    const tagsWidth = group.getBoundingClientRect().left - tags.getBoundingClientRect().left;
+                    const wrappedAction = await resize(`${Math.ceil(tagsWidth) + 4}px`);
+                    const wrappedTags = await resize(`${Math.ceil(tagsWidth * 0.7)}px`);
+                    await resize('');
+                    return { wide, wrappedAction, wrappedTags };
+                });
+                assert.equal(layouts.wide.tagLines, 1);
+                assert.equal(layouts.wide.ownLine, false);
+                assert.equal(layouts.wide.divider, 'visible');
+                assert.equal(layouts.wide.sameColor, true);
+                assert.equal(layouts.wrappedTags.tagLines, 2);
+                assert.equal(layouts.wrappedTags.ownLine, false);
+                assert.equal(layouts.wrappedTags.divider, 'visible');
+                assert.equal(layouts.wrappedAction.tagLines, 1);
+                assert.equal(layouts.wrappedAction.ownLine, true);
+                assert.equal(layouts.wrappedAction.divider, 'hidden');
+                assert.equal(layouts.wrappedAction.gutter, 0);
+                await trigger.click();
+            }
+            async function applyWithDefault() {
+                await openPicker();
+                assert.equal(await picker.getByRole('radio', { name: 'Match any' }).isChecked(), true);
+                assert.equal(await colors(picker), defaultTheme);
+                await picker.getByRole('checkbox', { name: tagA, exact: true }).check();
+                await picker.getByRole('checkbox', { name: tagB, exact: true }).check();
+                await picker.getByRole('button', { name: 'Apply filter' }).click();
+            }
+            try {
+                await applyWithDefault();
+                await t.page.waitForFunction(() =>
+                    window.__fixture.requests.some((request) => request.term === 'Ecstatica')
+                );
+                assert.equal(await row(101).isVisible(), true);
+                await bar.getByRole('button', { name: 'Cancel scan' }).click();
+                assert.equal(await bar.isVisible(), false);
+                assert.equal(await row(101).isVisible(), true);
+
+                await applyWithDefault();
+                assert.equal(await row(940).isVisible(), true);
+                await bar.getByRole('button', { name: 'Clear filter' }).waitFor({ state: 'visible' });
+                assert.match(await bar.innerText(), /Match any:/);
+                assert.match(await bar.getByRole('status').innerText(), /Showing 3 of 5.*verified for 1/);
+                assert.equal(await colors(bar), defaultTheme);
+                assert.equal(await row(101).isVisible(), true, 'One exact tag is enough in Match any');
+                assert.equal(
+                    await row(103).isVisible(),
+                    false,
+                    'A longer tag containing the name is not an exact match'
+                );
+
+                await t.page.evaluate(() =>
+                    window.__fixture.menus.find((menu) => menu.label.endsWith(': Settings')).callback()
+                );
+                const settings = t.page.getByRole('dialog', { name: 'Steam Hover settings' });
+                await settings.getByLabel('Theme', { exact: true }).selectOption(alternateTheme);
+                await settings.getByRole('button', { name: 'Save settings' }).click();
+                await settings.waitFor({ state: 'hidden' });
+                assert.equal(await colors(bar), alternateTheme);
+
+                await openPicker();
+                assert.equal(await colors(picker), alternateTheme);
+                await picker.getByRole('checkbox', { name: tagB, exact: true }).waitFor();
+                assert.equal(await picker.getByRole('checkbox', { name: tagB, exact: true }).isChecked(), true);
+                await picker.getByRole('radio', { name: 'Match all' }).check();
+                await picker.getByRole('button', { name: 'Apply filter' }).click();
+                await bar.getByRole('button', { name: 'Clear filter' }).waitFor({ state: 'visible' });
+                assert.match(await bar.innerText(), /Match all:/);
+                assert.match(await bar.getByRole('status').innerText(), /Showing 2 of 5.*verified for 1/);
+                assert.equal(await row(100).isVisible(), true);
+                assert.equal(await row(102).isVisible(), true, 'Use tags from the verified base game');
+                assert.equal(await row(101).isVisible(), false);
+                assert.equal(await row(940).isVisible(), false);
+                if (site === 'csrinru')
+                    assert.equal(await t.page.getByText('Forum rules', { exact: true }).isVisible(), true);
+                assert.ok(
+                    (await t.fixture()).requests.every((request) => request.kind !== 'reviews' || request.appId === 620)
+                );
+                await openPicker();
+                assert.equal(await picker.getByRole('radio', { name: 'Match all' }).isChecked(), true);
+                const otherTags = picker.getByText('Other tags on this page', { exact: true });
+                await otherTags.waitFor({ state: 'visible' });
+                const requestCount = (await t.fixture()).requests.length;
+                await otherTags.click();
+                const findTags = picker.getByRole('searchbox', { name: 'Find other Steam tags' });
+                await findTags.fill('Action');
+                await picker.getByRole('checkbox', { name: 'Action Roguelite', exact: true }).check();
+                assert.equal((await t.fixture()).requests.length, requestCount, 'Page tags reuse the completed scan');
+                await picker.getByRole('radio', { name: 'Match any' }).check();
+                await picker.getByRole('button', { name: 'Apply filter' }).click();
+                await bar.getByRole('button', { name: 'Clear filter' }).waitFor({ state: 'visible' });
+                assert.match(await bar.getByRole('status').innerText(), /Showing 4 of 5/);
+                assert.equal(await row(103).isVisible(), true, 'A tag from a hidden game can broaden the filter');
+                await bar.getByRole('button', { name: 'Clear filter' }).click();
+                assert.equal(await row(101).isVisible(), true);
+                assert.equal(await row(940).isVisible(), true);
+                t.noErrors();
+            } finally {
+                await t.close();
+            }
+        });
+
         await run(`${site}: actual tags in first card, reviews independent, no speculative batch`, async () => {
             const t = await setup(site, { rows: [defaultRows[0]] });
             try {

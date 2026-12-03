@@ -52,6 +52,7 @@ export function create1337xAdapter({ window: win, document: doc, cleanTitle, sou
                   rawTitle,
                   url: url.href,
                   link,
+                  row,
                   explicitAppId:
                       explicit.length === 1 ? explicit[0].appId : titleAppId ? Number(titleAppId) : undefined,
                   detectionReason: explicitGame

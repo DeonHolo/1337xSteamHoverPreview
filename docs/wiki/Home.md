@@ -1,6 +1,6 @@
 # 1337x Steam Hover Preview wiki
 
-Version **5.09** uses shared core **1.0.15** to [keep the chooser open while moving to it](Match-Recovery.md). See [rating display and alignment](Rating-Display.md).
+Version **5.10** uses shared core **1.0.22** and adds filtering by Steam tags. See [match recovery](Match-Recovery.md) and [rating display](Rating-Display.md).
 
 
 - [Search by name inside the chooser](Search-by-Name.md)
@@ -27,6 +27,16 @@ Use the media arrows/thumbnails, click a trailer to start playback, and expand s
 The card retains Open on Steam and Magnet Download, including theatre actions. Magnets are extracted and opened only when clicked, with retry/source-page recovery if unavailable. Failed title matching may also read the description page for a Steam link. The native light palette and dark theme option remain supported.
 
 Long titles wrap beside the small correction button. Open on Steam stays at the bottom-left; failed cards keep Choose Steam game… below their actions. The scripts remain separate installations with independent saved corrections.
+
+## Filter this page by Steam tags
+
+Hover a game and choose **Filter by tags…** after its last tag. The rating-style divider appears when the action shares a line with that tag. Select the Steam Store tags you want and choose **Apply filter**. **Match any** is the default and shows games with at least one selected tag. **Match all** requires every selected tag. The picker and result bar follow the script's theme setting, and the result bar shows which mode is active.
+
+The picker and scan use up to 20 tags per Steam store page. The filter checks game listings on the current page, keeps the list visible until the scan finishes, and counts listings whose tags could not be verified. It reuses cached Steam data and can run with On hover only selected. **Cancel scan** stops the work, and **Clear filter** restores all rows. Navigating to another page starts with the site's full list.
+
+**Scan page for tags** and **Apply filter** can both check two listings at a time in a background tab. The same Steam request limits and rate-limit handling apply in both tab states. The browser can still throttle or freeze hidden tabs.
+
+Expand **Other tags on this page** to search and select verified tags from other listings, including hidden games. If the script hasn't scanned the page yet, choose **Scan page for tags** to find them while keeping the current list intact. Once the scan finishes, **Apply filter** uses those same results directly. Only new or changed listings need another lookup. Reload the page to start a fresh scan, which can still reuse the Steam cache.
 
 ## Background loading and cache
 

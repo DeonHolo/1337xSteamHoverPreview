@@ -103,12 +103,12 @@ export function previewReleaseText(data) {
     return upcoming ? (date ? `Planned release: ${date}` : 'Coming soon') : date ? `Released: ${date}` : '';
 }
 
-export function previewTagsMarkup(data) {
+export function previewTagsMarkup(data, canFilter = false) {
     const tags = Array.isArray(data?.tags)
         ? data.tags.filter((tag) => typeof tag === 'string' && tag.trim()).slice(0, 5)
         : [];
     if (tags.length && data.tagsSource !== 'genres')
-        return `<strong>Tags:</strong> ${tags.map(escapePreviewHtml).join(' • ')}`;
+        return `<strong>Tags:</strong> ${tags.map(escapePreviewHtml).join(' • ')}${canFilter ? ' <span class="steamTagFilter"><span class="steamTagFilterDivider" aria-hidden="true">|</span><button type="button" class="steamMetadataRetry steamTagFilterOpen" aria-haspopup="dialog">Filter by tags…</button></span>' : ''}`;
     if (data?.tagState === 'loading') return '<span>Loading Steam tags…</span>';
     return '<span>Steam tags unavailable</span> <button type="button" class="steamMetadataRetry" data-retry="tags">Retry tags</button>';
 }
@@ -157,6 +157,7 @@ export function mountSteamHoverPreview({
     client,
     adapter,
     addStyle,
+    openTagFilter,
     document: doc = globalThis.document,
     window: win = globalThis.window
 }) {
@@ -919,6 +920,11 @@ export function mountSteamHoverPreview({
         .steamHoverPreview button, .steamHoverPreview input { font-family:inherit; }
         .steamHoverPreview button:focus-visible, .steamHoverPreview a:focus-visible, .steamHoverPreview input:focus-visible, .steamPreviewTheatre :focus-visible { outline:2px solid #58a6ff; outline-offset:2px; }
         .steamHoverPreview .steamMetadataRetry, .steamHoverPreview .steamCorrectToggle, .steamHoverPreview .steamSourceAction { border:0; padding:0; background:none; color:var(--steam-preview-link); text-decoration:underline; cursor:pointer; font:inherit; }
+        .steamHoverPreview .steamTagFilter { --steam-tag-divider-width:calc(1ch + 6px); display:inline-block; white-space:nowrap; }
+        .steamHoverPreview .steamTagFilterDivider { display:inline-block; width:var(--steam-tag-divider-width); text-align:center; }
+        .steamHoverPreview .steamTagFilterOpen { display:inline-block; margin:0; white-space:nowrap; vertical-align:baseline; }
+        .steamHoverPreview .steamTags[data-filter-own-line] .steamTagFilterDivider { visibility:hidden; }
+        .steamHoverPreview .steamTags[data-filter-own-line] .steamTagFilterOpen { position:relative; inset-inline-start:calc(-1 * var(--steam-tag-divider-width)); }
         .steamHoverPreview .tipActions { flex-wrap:wrap; gap:6px 16px; }
         .steamHoverPreview .steamSourceAction, .steamPreviewTheatreFooterActions button { display:inline-flex; align-items:center; gap:4px; border:0; background:transparent; color:inherit; font:inherit; padding:0; cursor:pointer; text-decoration:underline; }
         .steamHoverTip { box-shadow:0 2px 8px rgba(0,0,0,0.25); }
@@ -1100,7 +1106,7 @@ export function mountSteamHoverPreview({
         tip.setAttribute('aria-busy', 'false');
         tip.setAttribute('aria-labelledby', `${idPrefix}-title`);
         tip.dataset.previewAppId = String(data.appId || data.steam_appid || '');
-        tip.innerHTML = `${renderMediaCarousel(currentMedia, currentMediaTitle)}<p class="steamGameTitle"><strong id="${idPrefix}-title">${escapeHtml(currentMediaTitle)}</strong><button type="button" class="steamCorrectToggle" aria-expanded="false">Wrong game?</button></p>${release ? `<p class="steamReleaseDate">${releaseHtml}</p>` : ''}<div data-meta-host>${renderMeta(data)}</div>${parent}<p>${escapeHtml(data.short_description || 'No description available.')}</p><p class="steamRating" aria-live="polite">${previewReviewsMarkup(data)}</p><p class="steamTags" aria-live="polite">${previewTagsMarkup(data)}</p><div class="tipActions">${renderActions(data)}</div>${utilityMarkup()}`;
+        tip.innerHTML = `${renderMediaCarousel(currentMedia, currentMediaTitle)}<p class="steamGameTitle"><strong id="${idPrefix}-title">${escapeHtml(currentMediaTitle)}</strong><button type="button" class="steamCorrectToggle" aria-expanded="false">Wrong game?</button></p>${release ? `<p class="steamReleaseDate">${releaseHtml}</p>` : ''}<div data-meta-host>${renderMeta(data)}</div>${parent}<p>${escapeHtml(data.short_description || 'No description available.')}</p><p class="steamRating" aria-live="polite">${previewReviewsMarkup(data)}</p><p class="steamTags" aria-live="polite">${previewTagsMarkup(data, Boolean(openTagFilter && currentSource.row))}</p><div class="tipActions">${renderActions(data)}</div>${utilityMarkup()}`;
         makeVisible();
     }
 
@@ -1141,7 +1147,8 @@ export function mountSteamHoverPreview({
         const tags = tip.querySelector('.steamTags');
         const reviews = tip.querySelector('.steamRating');
         // Each field owns its small subtree; media DOM and controls are never replaced here.
-        if (tags && tags.innerHTML !== previewTagsMarkup(data)) tags.innerHTML = previewTagsMarkup(data);
+        const tagMarkup = previewTagsMarkup(data, Boolean(openTagFilter && currentSource?.row));
+        if (tags && tags.innerHTML !== tagMarkup) tags.innerHTML = tagMarkup;
         if (reviews && reviews.innerHTML !== previewReviewsMarkup(data)) reviews.innerHTML = previewReviewsMarkup(data);
         requestPosition();
     }
@@ -1271,6 +1278,17 @@ export function mountSteamHoverPreview({
 
     function positionTip() {
         if (disposed || tip.style.display !== 'block') return;
+        const filter = tip.querySelector('.steamTagFilter');
+        if (filter?.previousSibling?.nodeType === 3) {
+            const range = document.createRange();
+            range.selectNodeContents(filter.previousSibling);
+            const lastTag = [...range.getClientRects()].filter((rect) => rect.width > 0).at(-1);
+            // Preserve the divider's layout space so hiding it cannot pull the action back onto the tag line.
+            filter.parentElement.toggleAttribute(
+                'data-filter-own-line',
+                Boolean(lastTag && filter.getBoundingClientRect().top >= lastTag.bottom)
+            );
+        }
         const anchor = currentHoveredLink?.getBoundingClientRect?.();
         const scrollX = window.scrollX || 0;
         const scrollY = window.scrollY || 0;
@@ -2239,6 +2257,7 @@ export function mountSteamHoverPreview({
             return void playActiveVideo();
         }
         if (target.matches('.copyAppIdBtn')) return void copyAppId(target);
+        if (target.matches('.steamTagFilterOpen')) return openTagFilter(currentSource);
         if (target.matches('.steamCorrectToggle'))
             return tip.querySelector('.steamCorrection')?.hidden ? openCorrection() : closeCorrection();
         if (target.hasAttribute('data-correction-close')) return closeCorrection();

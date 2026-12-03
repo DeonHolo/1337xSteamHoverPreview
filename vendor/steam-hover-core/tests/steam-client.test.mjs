@@ -996,6 +996,35 @@ test('hidden tabs use a single worker and visibility can resume a wider pool', a
     assert.equal(scheduler.stats().peakActive, 3);
 });
 
+test('a hidden scan can use spare slots without expanding preload concurrency', async (t) => {
+    const scheduler = createRequestScheduler({ concurrency: 2, minInterval: 0, isHidden: () => true });
+    t.after(() => scheduler.dispose());
+    const releases = new Map();
+    const task = (key) => () => new Promise((resolve) => releases.set(key, resolve));
+    const first = scheduler.run('first-preload', task('first-preload'));
+    await waitFor(() => releases.has('first-preload'));
+    const queued = scheduler.run('second-preload', task('second-preload'));
+    const scan = scheduler.run('scan', task('scan'), { scan: true });
+    await waitFor(() => releases.has('scan'));
+    assert.equal(releases.has('second-preload'), false);
+
+    const abort = new AbortController();
+    const shared = scheduler.run('second-preload', () => assert.fail('Shared task started twice'), {
+        scan: true,
+        signal: abort.signal
+    });
+    const rejected = assert.rejects(shared, { code: 'ABORTED' });
+    abort.abort();
+    releases.get('scan')();
+    await Promise.all([scan, rejected]);
+    await tick(10);
+    assert.equal(releases.has('second-preload'), false, 'A cancelled scan cannot grant a preload another slot');
+    releases.get('first-preload')();
+    await waitFor(() => releases.has('second-preload'));
+    releases.get('second-preload')();
+    await Promise.all([first, queued]);
+});
+
 test('HTTP 429 retries after cooldown while a different host can proceed', async (t) => {
     const scheduler = createRequestScheduler({ concurrency: 1, minInterval: 0, maxRetries: 1, random: () => 0 });
     t.after(() => scheduler.dispose());

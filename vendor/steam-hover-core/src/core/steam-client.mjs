@@ -1,11 +1,12 @@
 import SteamTextFuse from '../assets/fuse.basic.min.mjs';
 
 /** Shared Steam providers, matching, request scheduling and field-level cache. No runtime dependencies. */
-export const CORE_VERSION = '1.0.15';
+export const CORE_VERSION = '1.0.22';
 
 const STEAM_SCHEMA = 3;
 const STEAM_RESOLVER = 11;
 const STEAM_PROVIDER = 2;
+const STEAM_TAG_SCOPE = 'store-top-20';
 const STEAM_DAY = 86400000;
 const STEAM_LANGUAGE = 'english';
 const STEAM_COUNTRY = 'us';
@@ -601,10 +602,17 @@ export function createRequestScheduler(options = {}) {
             clearTimer(timer);
             timer = null;
         }
-        const cap = isHidden() ? hiddenConcurrency : concurrency;
-        while (active < cap) {
+        const hidden = isHidden();
+        while (active < concurrency) {
+            const aboveHiddenLimit = hidden && active >= hiddenConcurrency;
             const queued = [...jobs.values()]
-                .filter((job) => job.state === 'queued' && job.consumers.size)
+                .filter(
+                    (job) =>
+                        job.state === 'queued' &&
+                        job.consumers.size &&
+                        // Only a live scan consumer can use the extra slots in a hidden tab.
+                        (!aboveHiddenLimit || [...job.consumers.values()].some((consumer) => consumer.scan))
+                )
                 .sort((a, b) => a.priority - b.priority || a.order - b.order);
             if (!queued.length) return;
             const time = now();
@@ -677,7 +685,7 @@ export function createRequestScheduler(options = {}) {
         }
     }
 
-    function run(key, task, { priority = 'background', signal, host = '' } = {}) {
+    function run(key, task, { priority = 'background', signal, host = '', scan = false } = {}) {
         if (disposed || signal?.aborted) return Promise.reject(steamAbortError());
         let job = jobs.get(key);
         if (!job) {
@@ -700,7 +708,7 @@ export function createRequestScheduler(options = {}) {
         }
         const id = serial++;
         const promise = new Promise((resolve, reject) => {
-            const consumer = { resolve, reject, cleanup: null };
+            const consumer = { resolve, reject, cleanup: null, scan };
             const cancel = () => {
                 if (!job.consumers.delete(id)) return;
                 consumer.cleanup?.();
@@ -1148,7 +1156,7 @@ export function createSteamClient(env = {}) {
         return Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Math.max(0, Date.parse(match[1]) - now()) || 0;
     }
 
-    async function request(resource, url, { priority, signal, text = false, token = generation } = {}) {
+    async function request(resource, url, { priority, signal, text = false, token = generation, scan = false } = {}) {
         checkGeneration(token, signal);
         const host = new URL(url).hostname;
         try {
@@ -1248,7 +1256,7 @@ export function createSteamClient(env = {}) {
                             }
                         });
                     }),
-                { priority, signal, host }
+                { priority, signal, host, scan }
             );
             checkGeneration(token, signal);
             return value;
@@ -1617,11 +1625,12 @@ export function createSteamClient(env = {}) {
         if (typeof env.DOMParser !== 'function')
             throw steamError('SCHEMA', 'This browser cannot parse the Steam tag page.');
         const doc = new env.DOMParser().parseFromString(html, 'text/html');
-        const tags = [...doc.querySelectorAll('a.app_tag')]
+        const anchors = [...doc.querySelectorAll('a.app_tag')];
+        const popular = anchors.filter((anchor) => anchor.closest?.('.glance_tags.popular_tags'));
+        const tags = (popular.length ? popular : anchors)
             .map((element) => String(element.textContent || '').trim())
-            .filter((tag) => tag && tag !== '+')
-            .slice(0, 10);
-        if (tags.length) return [...new Set(tags)].slice(0, 5);
+            .filter((tag) => tag && tag !== '+' && tag.length <= 100);
+        if (tags.length) return [...new Set(tags)].slice(0, 20);
         if (
             doc.querySelector('#agegate_box, .agegate_birthday_selector') ||
             /access\s+denied|verify\s+you\s+are\s+human|captcha/i.test(doc.title || '')
@@ -1641,15 +1650,16 @@ export function createSteamClient(env = {}) {
         );
     }
 
-    async function ensureTags(appId, context, force = false) {
+    async function ensureTags(appId, context, force = false, requireStoreList = false) {
         const id = steamAppId(appId);
         const cached = touch('tags', id);
+        const recentFailure = cached?.attemptTs && now() - cached.attemptTs < 30000;
+        const adequateScope = !requireStoreList || cached?.scope === STEAM_TAG_SCOPE || cached?.state === 'error';
         if (
             !force &&
             tagUsable(cached) &&
-            (cached.state !== 'ready' ||
-                now() - cached.ts < STEAM_DAY ||
-                (cached.attemptTs && now() - cached.attemptTs < 30000))
+            (adequateScope || recentFailure) &&
+            (cached.state !== 'ready' || now() - cached.ts < STEAM_DAY || recentFailure)
         ) {
             measurements.tagCacheHits++;
             return cached;
@@ -1662,16 +1672,17 @@ export function createSteamClient(env = {}) {
             );
             const tags = parseTags(html);
             checkGeneration(context.token, context.signal);
-            const record = { tags, state: tags.length ? 'ready' : 'empty', ts: stamp() };
+            const record = { tags, scope: STEAM_TAG_SCOPE, state: tags.length ? 'ready' : 'empty', ts: stamp() };
             setRecord('tags', id, record);
             emit('tags', id);
             return record;
         } catch (error) {
             if (error?.code === 'ABORTED') throw error;
             checkGeneration(context.token, context.signal);
-            const record = cached?.tags?.length
-                ? { ...cached, attemptTs: stamp(), error: error.message }
-                : { tags: [], state: 'error', error: error.message, ts: stamp() };
+            const record =
+                cached?.tags?.length && tagUsable(cached)
+                    ? { ...cached, attemptTs: stamp(), error: error.message }
+                    : { tags: [], state: 'error', error: error.message, ts: stamp() };
             setRecord('tags', id, record);
             emit('tags', id);
             return record;
@@ -1838,6 +1849,28 @@ export function createSteamClient(env = {}) {
         return { ...data, match: resolved.match };
     }
 
+    async function loadFilterTags(source, { signal, priority = 'background', scan = false } = {}) {
+        await ready;
+        const context = { priority, signal, token: generation, scan };
+        checkGeneration(context.token, signal);
+        const { app } = await resolveSource(source, context);
+        const record = await ensureTags(app.steam_appid, context, false, true);
+        checkGeneration(context.token, signal);
+        return record.scope === STEAM_TAG_SCOPE ? record.tags : null;
+    }
+
+    function filterMatchKey(source) {
+        const correction = tables.corrections.get(source.key);
+        return JSON.stringify([
+            source.key,
+            source.title,
+            source.url,
+            source.explicitAppId,
+            correction?.ts,
+            correction?.appId
+        ]);
+    }
+
     async function correctMatch(source, value) {
         await ready;
         const id = steamParseAppInput(value);
@@ -1999,6 +2032,8 @@ export function createSteamClient(env = {}) {
     return {
         ready,
         loadPreview,
+        loadFilterTags,
+        filterMatchKey,
         searchGames,
         peekPreview,
         getPreviewData,

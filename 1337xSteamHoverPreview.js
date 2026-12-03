@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         1337x - Steam Hover Preview 
 // @namespace    https://greasyfork.org/en/users/1340389-deonholo
-// @version      5.09
-// @description  Actual Steam tags first, validated base-game matching, reviews, screenshots, trailers, and quick site actions
+// @version      5.10
+// @description  Steam hover previews with real Steam tags, tag filters, reviews, screenshots, trailers, and quick site actions
 // @icon         https://greasyfork.s3.us-east-2.amazonaws.com/x432yc9hx5t6o2gbe9ccr7k5l6u8
 // @author       DeonHolo
 // @license      MIT
@@ -35,8 +35,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-// Generated from source; edit src/ and rebuild. Shared core 1.0.15.
-// Build SHA-256: 5351072d24975cc525eb1e9169cd151272ef9cb7b8b6171eb1e6ce2fa6ea2ea5
+// Generated from source; edit src/ and rebuild. Shared core 1.0.22.
+// Build SHA-256: 95fed2aa9b0d244d17f6448e3575d04769fa9c6d79fa5153c804c7961afbe0f5
 (() => {
 'use strict';
 
@@ -261,11 +261,12 @@ return re;
 
 // Source: vendor/steam-hover-core/src/core/steam-client.mjs
 /** Shared Steam providers, matching, request scheduling and field-level cache. No runtime dependencies. */
-const CORE_VERSION = '1.0.15';
+const CORE_VERSION = '1.0.22';
 
 const STEAM_SCHEMA = 3;
 const STEAM_RESOLVER = 11;
 const STEAM_PROVIDER = 2;
+const STEAM_TAG_SCOPE = 'store-top-20';
 const STEAM_DAY = 86400000;
 const STEAM_LANGUAGE = 'english';
 const STEAM_COUNTRY = 'us';
@@ -861,10 +862,17 @@ function createRequestScheduler(options = {}) {
             clearTimer(timer);
             timer = null;
         }
-        const cap = isHidden() ? hiddenConcurrency : concurrency;
-        while (active < cap) {
+        const hidden = isHidden();
+        while (active < concurrency) {
+            const aboveHiddenLimit = hidden && active >= hiddenConcurrency;
             const queued = [...jobs.values()]
-                .filter((job) => job.state === 'queued' && job.consumers.size)
+                .filter(
+                    (job) =>
+                        job.state === 'queued' &&
+                        job.consumers.size &&
+                        // Only a live scan consumer can use the extra slots in a hidden tab.
+                        (!aboveHiddenLimit || [...job.consumers.values()].some((consumer) => consumer.scan))
+                )
                 .sort((a, b) => a.priority - b.priority || a.order - b.order);
             if (!queued.length) return;
             const time = now();
@@ -937,7 +945,7 @@ function createRequestScheduler(options = {}) {
         }
     }
 
-    function run(key, task, { priority = 'background', signal, host = '' } = {}) {
+    function run(key, task, { priority = 'background', signal, host = '', scan = false } = {}) {
         if (disposed || signal?.aborted) return Promise.reject(steamAbortError());
         let job = jobs.get(key);
         if (!job) {
@@ -960,7 +968,7 @@ function createRequestScheduler(options = {}) {
         }
         const id = serial++;
         const promise = new Promise((resolve, reject) => {
-            const consumer = { resolve, reject, cleanup: null };
+            const consumer = { resolve, reject, cleanup: null, scan };
             const cancel = () => {
                 if (!job.consumers.delete(id)) return;
                 consumer.cleanup?.();
@@ -1408,7 +1416,7 @@ function createSteamClient(env = {}) {
         return Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Math.max(0, Date.parse(match[1]) - now()) || 0;
     }
 
-    async function request(resource, url, { priority, signal, text = false, token = generation } = {}) {
+    async function request(resource, url, { priority, signal, text = false, token = generation, scan = false } = {}) {
         checkGeneration(token, signal);
         const host = new URL(url).hostname;
         try {
@@ -1508,7 +1516,7 @@ function createSteamClient(env = {}) {
                             }
                         });
                     }),
-                { priority, signal, host }
+                { priority, signal, host, scan }
             );
             checkGeneration(token, signal);
             return value;
@@ -1877,11 +1885,12 @@ function createSteamClient(env = {}) {
         if (typeof env.DOMParser !== 'function')
             throw steamError('SCHEMA', 'This browser cannot parse the Steam tag page.');
         const doc = new env.DOMParser().parseFromString(html, 'text/html');
-        const tags = [...doc.querySelectorAll('a.app_tag')]
+        const anchors = [...doc.querySelectorAll('a.app_tag')];
+        const popular = anchors.filter((anchor) => anchor.closest?.('.glance_tags.popular_tags'));
+        const tags = (popular.length ? popular : anchors)
             .map((element) => String(element.textContent || '').trim())
-            .filter((tag) => tag && tag !== '+')
-            .slice(0, 10);
-        if (tags.length) return [...new Set(tags)].slice(0, 5);
+            .filter((tag) => tag && tag !== '+' && tag.length <= 100);
+        if (tags.length) return [...new Set(tags)].slice(0, 20);
         if (
             doc.querySelector('#agegate_box, .agegate_birthday_selector') ||
             /access\s+denied|verify\s+you\s+are\s+human|captcha/i.test(doc.title || '')
@@ -1901,15 +1910,16 @@ function createSteamClient(env = {}) {
         );
     }
 
-    async function ensureTags(appId, context, force = false) {
+    async function ensureTags(appId, context, force = false, requireStoreList = false) {
         const id = steamAppId(appId);
         const cached = touch('tags', id);
+        const recentFailure = cached?.attemptTs && now() - cached.attemptTs < 30000;
+        const adequateScope = !requireStoreList || cached?.scope === STEAM_TAG_SCOPE || cached?.state === 'error';
         if (
             !force &&
             tagUsable(cached) &&
-            (cached.state !== 'ready' ||
-                now() - cached.ts < STEAM_DAY ||
-                (cached.attemptTs && now() - cached.attemptTs < 30000))
+            (adequateScope || recentFailure) &&
+            (cached.state !== 'ready' || now() - cached.ts < STEAM_DAY || recentFailure)
         ) {
             measurements.tagCacheHits++;
             return cached;
@@ -1922,16 +1932,17 @@ function createSteamClient(env = {}) {
             );
             const tags = parseTags(html);
             checkGeneration(context.token, context.signal);
-            const record = { tags, state: tags.length ? 'ready' : 'empty', ts: stamp() };
+            const record = { tags, scope: STEAM_TAG_SCOPE, state: tags.length ? 'ready' : 'empty', ts: stamp() };
             setRecord('tags', id, record);
             emit('tags', id);
             return record;
         } catch (error) {
             if (error?.code === 'ABORTED') throw error;
             checkGeneration(context.token, context.signal);
-            const record = cached?.tags?.length
-                ? { ...cached, attemptTs: stamp(), error: error.message }
-                : { tags: [], state: 'error', error: error.message, ts: stamp() };
+            const record =
+                cached?.tags?.length && tagUsable(cached)
+                    ? { ...cached, attemptTs: stamp(), error: error.message }
+                    : { tags: [], state: 'error', error: error.message, ts: stamp() };
             setRecord('tags', id, record);
             emit('tags', id);
             return record;
@@ -2098,6 +2109,28 @@ function createSteamClient(env = {}) {
         return { ...data, match: resolved.match };
     }
 
+    async function loadFilterTags(source, { signal, priority = 'background', scan = false } = {}) {
+        await ready;
+        const context = { priority, signal, token: generation, scan };
+        checkGeneration(context.token, signal);
+        const { app } = await resolveSource(source, context);
+        const record = await ensureTags(app.steam_appid, context, false, true);
+        checkGeneration(context.token, signal);
+        return record.scope === STEAM_TAG_SCOPE ? record.tags : null;
+    }
+
+    function filterMatchKey(source) {
+        const correction = tables.corrections.get(source.key);
+        return JSON.stringify([
+            source.key,
+            source.title,
+            source.url,
+            source.explicitAppId,
+            correction?.ts,
+            correction?.appId
+        ]);
+    }
+
     async function correctMatch(source, value) {
         await ready;
         const id = steamParseAppInput(value);
@@ -2259,6 +2292,8 @@ function createSteamClient(env = {}) {
     return {
         ready,
         loadPreview,
+        loadFilterTags,
+        filterMatchKey,
         searchGames,
         peekPreview,
         getPreviewData,
@@ -2528,12 +2563,12 @@ function previewReleaseText(data) {
     return upcoming ? (date ? `Planned release: ${date}` : 'Coming soon') : date ? `Released: ${date}` : '';
 }
 
-function previewTagsMarkup(data) {
+function previewTagsMarkup(data, canFilter = false) {
     const tags = Array.isArray(data?.tags)
         ? data.tags.filter((tag) => typeof tag === 'string' && tag.trim()).slice(0, 5)
         : [];
     if (tags.length && data.tagsSource !== 'genres')
-        return `<strong>Tags:</strong> ${tags.map(escapePreviewHtml).join(' • ')}`;
+        return `<strong>Tags:</strong> ${tags.map(escapePreviewHtml).join(' • ')}${canFilter ? ' <span class="steamTagFilter"><span class="steamTagFilterDivider" aria-hidden="true">|</span><button type="button" class="steamMetadataRetry steamTagFilterOpen" aria-haspopup="dialog">Filter by tags…</button></span>' : ''}`;
     if (data?.tagState === 'loading') return '<span>Loading Steam tags…</span>';
     return '<span>Steam tags unavailable</span> <button type="button" class="steamMetadataRetry" data-retry="tags">Retry tags</button>';
 }
@@ -2582,6 +2617,7 @@ function mountSteamHoverPreview({
     client,
     adapter,
     addStyle,
+    openTagFilter,
     document: doc = globalThis.document,
     window: win = globalThis.window
 }) {
@@ -3344,6 +3380,11 @@ function mountSteamHoverPreview({
         .steamHoverPreview button, .steamHoverPreview input { font-family:inherit; }
         .steamHoverPreview button:focus-visible, .steamHoverPreview a:focus-visible, .steamHoverPreview input:focus-visible, .steamPreviewTheatre :focus-visible { outline:2px solid #58a6ff; outline-offset:2px; }
         .steamHoverPreview .steamMetadataRetry, .steamHoverPreview .steamCorrectToggle, .steamHoverPreview .steamSourceAction { border:0; padding:0; background:none; color:var(--steam-preview-link); text-decoration:underline; cursor:pointer; font:inherit; }
+        .steamHoverPreview .steamTagFilter { --steam-tag-divider-width:calc(1ch + 6px); display:inline-block; white-space:nowrap; }
+        .steamHoverPreview .steamTagFilterDivider { display:inline-block; width:var(--steam-tag-divider-width); text-align:center; }
+        .steamHoverPreview .steamTagFilterOpen { display:inline-block; margin:0; white-space:nowrap; vertical-align:baseline; }
+        .steamHoverPreview .steamTags[data-filter-own-line] .steamTagFilterDivider { visibility:hidden; }
+        .steamHoverPreview .steamTags[data-filter-own-line] .steamTagFilterOpen { position:relative; inset-inline-start:calc(-1 * var(--steam-tag-divider-width)); }
         .steamHoverPreview .tipActions { flex-wrap:wrap; gap:6px 16px; }
         .steamHoverPreview .steamSourceAction, .steamPreviewTheatreFooterActions button { display:inline-flex; align-items:center; gap:4px; border:0; background:transparent; color:inherit; font:inherit; padding:0; cursor:pointer; text-decoration:underline; }
         .steamHoverTip { box-shadow:0 2px 8px rgba(0,0,0,0.25); }
@@ -3525,7 +3566,7 @@ function mountSteamHoverPreview({
         tip.setAttribute('aria-busy', 'false');
         tip.setAttribute('aria-labelledby', `${idPrefix}-title`);
         tip.dataset.previewAppId = String(data.appId || data.steam_appid || '');
-        tip.innerHTML = `${renderMediaCarousel(currentMedia, currentMediaTitle)}<p class="steamGameTitle"><strong id="${idPrefix}-title">${escapeHtml(currentMediaTitle)}</strong><button type="button" class="steamCorrectToggle" aria-expanded="false">Wrong game?</button></p>${release ? `<p class="steamReleaseDate">${releaseHtml}</p>` : ''}<div data-meta-host>${renderMeta(data)}</div>${parent}<p>${escapeHtml(data.short_description || 'No description available.')}</p><p class="steamRating" aria-live="polite">${previewReviewsMarkup(data)}</p><p class="steamTags" aria-live="polite">${previewTagsMarkup(data)}</p><div class="tipActions">${renderActions(data)}</div>${utilityMarkup()}`;
+        tip.innerHTML = `${renderMediaCarousel(currentMedia, currentMediaTitle)}<p class="steamGameTitle"><strong id="${idPrefix}-title">${escapeHtml(currentMediaTitle)}</strong><button type="button" class="steamCorrectToggle" aria-expanded="false">Wrong game?</button></p>${release ? `<p class="steamReleaseDate">${releaseHtml}</p>` : ''}<div data-meta-host>${renderMeta(data)}</div>${parent}<p>${escapeHtml(data.short_description || 'No description available.')}</p><p class="steamRating" aria-live="polite">${previewReviewsMarkup(data)}</p><p class="steamTags" aria-live="polite">${previewTagsMarkup(data, Boolean(openTagFilter && currentSource.row))}</p><div class="tipActions">${renderActions(data)}</div>${utilityMarkup()}`;
         makeVisible();
     }
 
@@ -3566,7 +3607,8 @@ function mountSteamHoverPreview({
         const tags = tip.querySelector('.steamTags');
         const reviews = tip.querySelector('.steamRating');
         // Each field owns its small subtree; media DOM and controls are never replaced here.
-        if (tags && tags.innerHTML !== previewTagsMarkup(data)) tags.innerHTML = previewTagsMarkup(data);
+        const tagMarkup = previewTagsMarkup(data, Boolean(openTagFilter && currentSource?.row));
+        if (tags && tags.innerHTML !== tagMarkup) tags.innerHTML = tagMarkup;
         if (reviews && reviews.innerHTML !== previewReviewsMarkup(data)) reviews.innerHTML = previewReviewsMarkup(data);
         requestPosition();
     }
@@ -3696,6 +3738,17 @@ function mountSteamHoverPreview({
 
     function positionTip() {
         if (disposed || tip.style.display !== 'block') return;
+        const filter = tip.querySelector('.steamTagFilter');
+        if (filter?.previousSibling?.nodeType === 3) {
+            const range = document.createRange();
+            range.selectNodeContents(filter.previousSibling);
+            const lastTag = [...range.getClientRects()].filter((rect) => rect.width > 0).at(-1);
+            // Preserve the divider's layout space so hiding it cannot pull the action back onto the tag line.
+            filter.parentElement.toggleAttribute(
+                'data-filter-own-line',
+                Boolean(lastTag && filter.getBoundingClientRect().top >= lastTag.bottom)
+            );
+        }
         const anchor = currentHoveredLink?.getBoundingClientRect?.();
         const scrollX = window.scrollX || 0;
         const scrollY = window.scrollY || 0;
@@ -4664,6 +4717,7 @@ function mountSteamHoverPreview({
             return void playActiveVideo();
         }
         if (target.matches('.copyAppIdBtn')) return void copyAppId(target);
+        if (target.matches('.steamTagFilterOpen')) return openTagFilter(currentSource);
         if (target.matches('.steamCorrectToggle'))
             return tip.querySelector('.steamCorrection')?.hidden ? openCorrection() : closeCorrection();
         if (target.hasAttribute('data-correction-close')) return closeCorrection();
@@ -5020,9 +5074,22 @@ function startSteamHover({
         return chosen === 'light' || chosen === 'dark' ? chosen : id === '1337x' ? 'light' : 'dark';
     };
     adapter = createAdapter({ window: win, document: doc, cleanTitle, sourceTools, colorTag, getTheme: theme });
+    const tagFilter = createSteamTagFilter({
+        doc,
+        win,
+        adapter,
+        client,
+        theme,
+        onStart: () => view.hide(),
+        onSettled: () => schedulePump()
+    });
     const view = mountPreview({
         client,
         adapter,
+        openTagFilter: (source) => {
+            view.hide();
+            tagFilter.open(source);
+        },
         window: win,
         document: doc,
         addStyle: typeof GM_addStyle === 'function' ? GM_addStyle : undefined
@@ -5054,7 +5121,7 @@ function startSteamHover({
         }, delay);
     }
     function pump() {
-        if (disposed || client.getSettings().preload === 'hover') return;
+        if (disposed || tagFilter.scanning || client.getSettings().preload === 'hover') return;
         // Leave transport capacity available for an active hover. Hidden tabs warm serially.
         const limit = doc.hidden ? 1 : 2;
         const sorted = [...queue.entries()].sort(
@@ -5108,11 +5175,13 @@ function startSteamHover({
     }
     const unsubscribe = client.subscribe((event) => {
         if (event.kind === 'clear') {
+            tagFilter.clear();
             view.hide();
             resetPreloads();
         }
         if (event.kind === 'settings') {
             view.refreshSettings();
+            tagFilter.refreshTheme();
             resetPreloads();
         }
     });
@@ -5359,6 +5428,7 @@ function startSteamHover({
         scan,
         dispose() {
             disposed = true;
+            tagFilter.dispose();
             workGeneration++;
             for (const controller of active.values()) controller.abort();
             active.clear();
@@ -5375,6 +5445,362 @@ function startSteamHover({
             win.removeEventListener('scroll', scheduleScan);
             win.removeEventListener('resize', scheduleScan);
             panel?.close();
+        }
+    };
+}
+
+function createSteamTagFilter({ doc, win, adapter, client, theme, onStart, onSettled }) {
+    const selectedTags = new Set();
+    const hidden = new Set();
+    const style = doc.createElement('style');
+    style.textContent = '.steamHoverFilteredRow { display: none !important; }';
+    (doc.head || doc.documentElement).append(style);
+    const bar = doc.createElement('div');
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', 'Steam tag filter');
+    bar.style.cssText =
+        'position:fixed;bottom:12px;left:50%;transform:translateX(-50%);z-index:2147483000;width:max-content;max-width:calc(100vw - 44px);padding:8px 12px;border:1px solid #777;border-radius:6px;font:14px/1.4 system-ui;overflow-wrap:anywhere;';
+    const summary = doc.createElement('div');
+    const status = doc.createElement('div');
+    status.setAttribute('role', 'status');
+    const clearButton = doc.createElement('button');
+    clearButton.type = 'button';
+    clearButton.style.marginTop = '4px';
+    clearButton.addEventListener('click', () => clear());
+    bar.append(summary, status, clearButton);
+    let scan = null;
+    let picker = null;
+    let returnLink = null;
+    let activeMode = 'any';
+    let pageTags = null;
+    let pageResults = new Map();
+    let refreshPickerTags = null;
+
+    function setColors(element) {
+        const dark = theme() === 'dark';
+        element.style.colorScheme = dark ? 'dark' : 'light';
+        element.style.background = dark ? '#1c1c1c' : '#f5f5f5';
+        element.style.color = dark ? '#eee' : '#111';
+    }
+
+    function clear(restoreFocus = true) {
+        scan?.abort();
+        scan = null;
+        for (const row of hidden) row.classList.remove('steamHoverFilteredRow');
+        hidden.clear();
+        selectedTags.clear();
+        activeMode = 'any';
+        bar.remove();
+        if (restoreFocus && returnLink?.isConnected) returnLink.focus({ preventScroll: true });
+        returnLink = null;
+        onSettled();
+    }
+
+    function getScanEntries() {
+        const rows = new Map();
+        for (const link of adapter.getLinks()) {
+            const item = adapter.getSource(link);
+            if (item?.row && !rows.has(item.row)) rows.set(item.row, item);
+        }
+        return [...rows.values()].map((source) => ({ source, key: client.filterMatchKey(source) }));
+    }
+
+    function isCurrentEntry({ source, key }) {
+        const current = source.row.isConnected && adapter.getSource(source.link);
+        return current && client.filterMatchKey(current) === key;
+    }
+
+    async function collectPageTags(entries, signal, reportProgress) {
+        const results = new Array(entries.length);
+        let next = 0;
+        let checked = 0;
+        const progress = () => reportProgress(`Checking ${checked} of ${entries.length} Steam listings…`);
+        progress();
+
+        async function checkRows() {
+            while (!signal.aborted && next < entries.length) {
+                const index = next++;
+                const entry = entries[index];
+                let found = null;
+                try {
+                    found = await client.loadFilterTags(entry.source, { signal, scan: true });
+                } catch {
+                    // Unmatched titles and provider failures cannot confirm a tag match.
+                }
+                if (signal.aborted) return;
+                results[index] = { ...entry, tags: found };
+                checked++;
+                progress();
+            }
+        }
+
+        await Promise.all([checkRows(), checkRows()]);
+        if (signal.aborted) return [];
+        return results;
+    }
+
+    function rememberPageTags(results) {
+        pageResults = new Map(results.map((result) => [result.source.row, result]));
+        const tagsOnPage = new Map();
+        for (const { tags } of results) {
+            for (const tag of tags || []) tagsOnPage.set(tag.toLowerCase(), tag);
+        }
+        pageTags = [...tagsOnPage.values()].sort((a, b) => a.localeCompare(b));
+        refreshPickerTags?.();
+    }
+
+    async function apply(source, tags, mode) {
+        clear(false);
+        onStart();
+        returnLink = source.link;
+        activeMode = mode;
+        for (const tag of tags) selectedTags.add(tag);
+        const requiredTags = tags.map((tag) => tag.toLowerCase());
+        const match = (names) => {
+            const hasTag = (tag) => names.includes(tag);
+            return mode === 'all' ? requiredTags.every(hasTag) : requiredTags.some(hasTag);
+        };
+        summary.textContent = `Match ${mode}: ${tags.join(', ')}`;
+        setColors(bar);
+        doc.body.append(bar);
+        const cachedResults = [];
+        const pending = [];
+        for (const entry of getScanEntries()) {
+            const cached = pageResults.get(entry.source.row);
+            // An unverified listing was checked too. Its result stays unverified until a new scan.
+            if (cached?.key === entry.key) cachedResults.push({ ...entry, tags: cached.tags });
+            else pending.push(entry);
+        }
+        if (pending.length) {
+            const controller = new win.AbortController();
+            scan = controller;
+            clearButton.textContent = 'Cancel scan';
+            clearButton.focus({ preventScroll: true });
+            const newResults = await collectPageTags(
+                pending,
+                controller.signal,
+                (message) => (status.textContent = message)
+            );
+            if (controller.signal.aborted) return;
+            scan = null;
+            cachedResults.push(...newResults);
+        }
+        const results = cachedResults.filter(isCurrentEntry);
+        rememberPageTags(results);
+        let matched = 0;
+        let unverified = 0;
+        for (const { source: item, tags: listingTags } of results) {
+            if (listingTags && match(listingTags.map((tag) => tag.toLowerCase()))) matched++;
+            else {
+                if (!listingTags) unverified++;
+                hidden.add(item.row);
+                item.row.classList.add('steamHoverFilteredRow');
+            }
+        }
+        status.textContent = `Showing ${matched} of ${results.length} game listings.${unverified ? ` Steam tags could not be verified for ${unverified}.` : ''}`;
+        clearButton.textContent = 'Clear filter';
+        if (!pending.length) clearButton.focus({ preventScroll: true });
+        onSettled();
+    }
+
+    function open(source) {
+        if (picker || !source?.row) return;
+        const dialog = doc.createElement('dialog');
+        picker = dialog;
+        dialog.setAttribute('aria-label', 'Filter this page by Steam tags');
+        dialog.style.cssText =
+            'box-sizing:border-box;width:420px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;border:1px solid #777;border-radius:8px;padding:16px;font:14px/1.4 system-ui;';
+        setColors(dialog);
+        const title = doc.createElement('strong');
+        title.textContent = 'Filter this page by Steam tags';
+        const form = doc.createElement('form');
+        const modes = doc.createElement('fieldset');
+        modes.style.cssText =
+            'display:flex;flex-wrap:wrap;gap:4px 16px;min-width:0;margin:10px 0;padding:4px 0;border:0;';
+        const modeLegend = doc.createElement('legend');
+        modeLegend.textContent = 'Match mode';
+        modeLegend.style.cssText = 'font:inherit;font-weight:600;color:inherit;margin:0;padding:0;border:0;';
+        modes.append(modeLegend);
+        for (const mode of ['any', 'all']) {
+            const label = doc.createElement('label');
+            const input = doc.createElement('input');
+            input.type = 'radio';
+            input.name = 'steam-tag-match-mode';
+            input.value = mode;
+            input.checked = mode === activeMode;
+            label.append(input, doc.createTextNode(` Match ${mode}`));
+            modes.append(label);
+        }
+        const fields = doc.createElement('fieldset');
+        const legend = doc.createElement('legend');
+        legend.textContent = 'Steam tags';
+        legend.style.cssText = modeLegend.style.cssText;
+        const tagsGrid = doc.createElement('div');
+        tagsGrid.style.cssText =
+            'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:4px 12px;max-height:42vh;overflow:auto;padding:4px 2px;';
+        fields.append(legend, tagsGrid);
+        fields.style.cssText = 'min-width:0;margin:10px 0;padding:0;border:0;';
+        const otherTags = doc.createElement('details');
+        otherTags.style.marginTop = '8px';
+        const otherSummary = doc.createElement('summary');
+        otherSummary.textContent = 'Other tags on this page';
+        const pageTagStatus = doc.createElement('p');
+        pageTagStatus.setAttribute('role', 'status');
+        pageTagStatus.textContent = 'Scan this page to find tags from other games.';
+        const scanButton = doc.createElement('button');
+        scanButton.type = 'button';
+        scanButton.textContent = 'Scan page for tags';
+        scanButton.style.marginBlockStart = '6px';
+        scanButton.disabled = true;
+        const findTag = doc.createElement('input');
+        findTag.type = 'search';
+        findTag.hidden = true;
+        findTag.placeholder = 'Find a tag';
+        findTag.setAttribute('aria-label', 'Find other Steam tags');
+        findTag.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') event.preventDefault();
+        });
+        const otherGrid = doc.createElement('div');
+        otherGrid.style.cssText = tagsGrid.style.cssText;
+        otherGrid.style.maxHeight = '24vh';
+        function searchPageTags() {
+            const query = findTag.value.trim().toLowerCase();
+            for (const label of otherGrid.children) {
+                label.style.display = label.textContent.toLowerCase().includes(query) ? 'flex' : 'none';
+            }
+        }
+        findTag.addEventListener('input', searchPageTags);
+        otherTags.append(otherSummary, pageTagStatus, scanButton, findTag, otherGrid);
+        fields.append(otherTags);
+        const loading = doc.createElement('p');
+        loading.setAttribute('role', 'status');
+        loading.textContent = 'Loading Steam tags…';
+        const submit = doc.createElement('button');
+        submit.type = 'submit';
+        submit.textContent = 'Apply filter';
+        submit.disabled = true;
+        const cancel = doc.createElement('button');
+        cancel.type = 'button';
+        cancel.textContent = 'Cancel';
+        cancel.style.marginLeft = '8px';
+        cancel.addEventListener('click', () => dialog.close());
+        form.append(modes, fields, loading, submit, cancel);
+        const controller = new win.AbortController();
+        const gameTags = new Map();
+        let applied = false;
+        dialog.addEventListener('close', () => {
+            controller.abort();
+            if (scan === controller) {
+                scan = null;
+                onSettled();
+            }
+            dialog.remove();
+            picker = null;
+            refreshPickerTags = null;
+            if (!applied && source.link.isConnected) source.link.focus({ preventScroll: true });
+        });
+        form.addEventListener('change', () => {
+            submit.disabled = !fields.querySelector('input:checked');
+        });
+        form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const tags = [...fields.querySelectorAll('input:checked')].map((input) => input.value);
+            if (!tags.length) return;
+            const mode = modes.querySelector('input:checked').value;
+            applied = true;
+            dialog.close();
+            void apply(source, tags, mode);
+        });
+        dialog.append(title, form);
+        doc.body.append(dialog);
+        dialog.showModal();
+        function tagOption(tag) {
+            const label = doc.createElement('label');
+            label.style.cssText = 'display:flex;align-items:baseline;gap:4px;overflow-wrap:anywhere;';
+            const input = doc.createElement('input');
+            input.type = 'checkbox';
+            input.value = tag;
+            input.checked = selectedTags.has(tag);
+            label.append(input, doc.createTextNode(` ${tag}`));
+            return label;
+        }
+        refreshPickerTags = () => {
+            if (!dialog.open) return;
+            const checked = new Set([...otherGrid.querySelectorAll('input:checked')].map((input) => input.value));
+            otherGrid.replaceChildren();
+            for (const tag of new Set([...(pageTags || []), ...checked])) {
+                if (gameTags.has(tag.toLowerCase())) continue;
+                const option = tagOption(tag);
+                option.querySelector('input').checked = checked.has(tag);
+                otherGrid.append(option);
+            }
+            const hasOtherTags = otherGrid.childElementCount > 0;
+            pageTagStatus.textContent = hasOtherTags
+                ? ''
+                : pageTags
+                  ? 'No other tags were found.'
+                  : 'Scan this page to find tags from other games.';
+            pageTagStatus.hidden = hasOtherTags;
+            scanButton.hidden = hasOtherTags;
+            findTag.hidden = !hasOtherTags;
+            searchPageTags();
+        };
+        scanButton.addEventListener('click', async () => {
+            if (scan) {
+                pageTagStatus.textContent = 'A page scan is already running.';
+                return;
+            }
+            scan = controller;
+            scanButton.disabled = true;
+            const results = await collectPageTags(
+                getScanEntries(),
+                controller.signal,
+                (message) => (pageTagStatus.textContent = message)
+            );
+            if (controller.signal.aborted || scan !== controller) return;
+            scan = null;
+            const needsFocus = otherTags.open && [doc.body, scanButton].includes(doc.activeElement);
+            rememberPageTags(results.filter(isCurrentEntry));
+            scanButton.disabled = false;
+            if (needsFocus) (findTag.hidden ? scanButton : findTag).focus({ preventScroll: true });
+            onSettled();
+        });
+        function showTags(tags) {
+            if (!dialog.open) return;
+            loading.textContent = tags?.length ? '' : 'Steam tags for this game are unavailable.';
+            for (const tag of [...selectedTags, ...(tags || [])]) {
+                const key = tag.toLowerCase();
+                if (!gameTags.has(key)) gameTags.set(key, tag);
+            }
+            for (const tag of gameTags.values()) tagsGrid.append(tagOption(tag));
+            scanButton.disabled = false;
+            refreshPickerTags();
+            submit.disabled = !fields.querySelector('input:checked');
+        }
+        client
+            .loadFilterTags(source, { signal: controller.signal, priority: 'hover' })
+            .then(showTags, () => showTags(null));
+    }
+
+    return {
+        open,
+        clear() {
+            pageTags = null;
+            pageResults.clear();
+            clear(false);
+            if (picker?.open) picker.close();
+        },
+        refreshTheme() {
+            setColors(bar);
+            if (picker) setColors(picker);
+        },
+        get scanning() {
+            return Boolean(scan);
+        },
+        dispose() {
+            picker?.close();
+            clear(false);
+            style.remove();
         }
     };
 }
@@ -5434,6 +5860,7 @@ function create1337xAdapter({ window: win, document: doc, cleanTitle, sourceTool
                   rawTitle,
                   url: url.href,
                   link,
+                  row,
                   explicitAppId:
                       explicit.length === 1 ? explicit[0].appId : titleAppId ? Number(titleAppId) : undefined,
                   detectionReason: explicitGame
