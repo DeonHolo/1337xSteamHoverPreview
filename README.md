@@ -6,7 +6,9 @@
 
 A userscript that displays Steam game information when hovering over game torrent titles on 1337x. Get Steam details, screenshots, trailers, store links, and magnet actions without leaving the torrent list.
 
-![Warhammer 40,000: Dawn of War IV preview on 1337x](docs/images/steam-hover-preview.png)
+<p align="center">
+  <img src="docs/images/steam-hover-preview.png" alt="Warhammer 40,000: Dawn of War IV preview on 1337x">
+</p>
 
 The preview screenshot above was taken with the [Dark Reader](https://darkreader.org/) browser extension enabled. The script still fully supports the original 1337x light mode; Dark Reader only changes the page/theme colors.
 
